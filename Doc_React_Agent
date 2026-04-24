@@ -1,0 +1,240 @@
+这是一个能联网搜索 + 本地知识库检索 + 自动写文件的AI 智能助手（ReAct 智能体）
+import os
+import re
+from pydantic import SecretStr, BaseModel
+
+import pandas as pd
+import numpy as np
+import xlrd
+import openpyxl
+import matplotlib.pyplot as plt
+plt.rcParams['font.sans-serif'] = ['SimHei']
+plt.rcParams['axes.unicode_minus'] = False
+
+from fake_useragent import UserAgent
+import requests
+from tempfile import TemporaryDirectory
+import markdown
+from pptx import Presentation
+from pptx.util import Pt, Inches
+from pptx.enum.text import PP_ALIGN
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import qn
+from pptx.dml.color import RGBColor
+from bs4 import BeautifulSoup
+
+from langchain_openai import ChatOpenAI
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.document_loaders import DirectoryLoader, Docx2txtLoader, PyMuPDFLoader
+from langchain_community.vectorstores import LanceDB
+from langchain_community.agent_toolkits.openapi.toolkit import RequestsToolkit
+from langchain_community.agent_toolkits import FileManagementToolkit
+from langchain_community.utilities.requests import TextRequestsWrapper
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langgraph.prebuilt import create_react_agent
+from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.tools import tool
+
+# ===================== 【必须填写】你的API Key =====================
+API_KEY = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"  # 这里替换成你的真实key
+# ==================================================================
+
+# 自动创建所有需要的文件夹
+os.makedirs("../resources/inputs/docx/2005年书稿/", exist_ok=True)
+os.makedirs("../resources/inputs/pdf/", exist_ok=True)
+os.makedirs("../resources/vectors/", exist_ok=True)
+os.makedirs("../resources/outputs/", exist_ok=True)
+
+# -------------------------- 大模型初始化 --------------------------
+chat_model = ChatOpenAI(
+    model="gpt-4o-mini",
+    api_key=API_KEY,
+    base_url="https://api.chatanywhere.tech/v1",
+    temperature=0.1,
+    n=1,
+    max_retries=3
+)
+
+# -------------------------- 向量模型初始化 --------------------------
+embedding_model = HuggingFaceEmbeddings(
+    model_name="chuxin-llm/Chuxin-Embedding",
+    model_kwargs={"device": "cpu"},
+    encode_kwargs={"convert_to_numpy": True}
+)
+
+# -------------------------- 文档加载 --------------------------
+docx_loader = DirectoryLoader(
+    path="../resources/inputs/docx/2005年书稿/",
+    glob="**/**/*.docx",
+    loader_cls=Docx2txtLoader,
+    show_progress=True,
+    use_multithreading=True
+)
+
+pdf_loader = DirectoryLoader(
+    path="../resources/inputs/pdf/",
+    glob="**/*.pdf",
+    loader_cls=PyMuPDFLoader,
+    show_progress=True
+)
+
+# 加载文档（如果文件夹为空也不会报错）
+try:
+    docs = docx_loader.load()
+except:
+    docs = []
+
+# 文本分块
+text_splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=200)
+if docs:
+    docs = text_splitter.split_documents(docs)
+
+# -------------------------- 向量库构建 --------------------------
+vector_db_uri = "../resources/vectors"
+table_name = "biomedicine_book_2005"
+is_update = False
+vector_store = None
+
+vector_db_path = f"../resources/vectors/{table_name}.lance/"
+if not os.path.exists(vector_db_path) or is_update:
+    if docs:
+        vector_store = LanceDB.from_documents(
+            documents=docs,
+            embedding=embedding_model,
+            uri=vector_db_uri,
+            table_name=table_name
+        )
+else:
+    vector_store = LanceDB(
+        embedding=embedding_model,
+        uri=vector_db_uri,
+        table_name=table_name
+    )
+
+# -------------------------- 工具1：本地RAG检索 --------------------------
+@tool
+def search_biomedicine_tool(query: str):
+    """
+    本地生物医药知识库检索工具，用于查询2005年书稿内容
+    """
+    try:
+        retriever = vector_store.as_retriever(
+            search_type="mmr",
+            search_kwargs={"k": 20, "fetch_k": 100, "lambda_mult": 0.25}
+        )
+        results = retriever.batch([query])
+        print(f"【本地检索】{query} → 结果数量：{len(results)}")
+        return results
+    except:
+        return "本地知识库未构建或为空"
+
+# -------------------------- 工具2：联网搜索网页 --------------------------
+@tool
+def browser_use_tool(url: str) -> str:
+    """
+    访问网页并获取正文内容，用于查询最新医学指南、脑梗治疗方案
+    """
+    try:
+        headers = {"User-Agent": UserAgent(platforms=["pc"], browsers=["chrome"]).random}
+        resp = requests.get(url, timeout=30, headers=headers)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            return soup.get_text(separator="\n", strip=True)[:10000]
+        else:
+            return f"网页访问失败，状态码：{resp.status_code}"
+    except Exception as e:
+        return f"访问异常：{str(e)}"
+
+# -------------------------- 工具3：Markdown 转 PPT --------------------------
+@tool
+def markdown_to_ppt(markdown_file_name: str, output_ppt_name: str):
+    """
+    将输出目录中的Markdown文件转为PPT
+    """
+    try:
+        md_path = f"../resources/outputs/{markdown_file_name}"
+        with open(md_path, "r", encoding="utf-8") as f:
+            md_content = f.read()
+
+        html = markdown.markdown(md_content, extensions=["tables"])
+        prs = Presentation()
+        soup = BeautifulSoup(html, "html.parser")
+
+        for elem in soup.find_all(["h1", "h2", "h3", "table"]):
+            if elem.name.startswith("h"):
+                slide = prs.slides.add_slide(prs.slide_layouts[5])
+                slide.shapes.title.text = elem.get_text(strip=True)
+
+            elif elem.name == "table":
+                rows = elem.find_all("tr")
+                if not rows:
+                    continue
+                cols = len(rows[0].find_all(["th", "td"]))
+                table = prs.slides[-1].shapes.add_table(
+                    rows=len(rows), cols=cols,
+                    left=Inches(0.5), top=Inches(1.5),
+                    width=Inches(9), height=Inches(4)
+                ).table
+                for i, tr in enumerate(rows):
+                    for j, td in enumerate(tr.find_all(["th", "td"])):
+                        table.cell(i, j).text = td.get_text(strip=True)
+
+        save_path = f"../resources/outputs/{output_ppt_name}"
+        prs.save(save_path)
+        return f"✅ PPT已生成：{save_path}"
+    except Exception as e:
+        return f"❌ 生成PPT失败：{str(e)}"
+
+# -------------------------- 工具4：文件读写 --------------------------
+file_tools = FileManagementToolkit(
+    root_dir="../resources/outputs/",
+    selected_tools=["write_file", "read_file", "list_directory"],
+).get_tools()
+
+# -------------------------- 合并所有工具 --------------------------
+tools = file_tools + [search_biomedicine_tool, browser_use_tool, markdown_to_ppt]
+
+# -------------------------- 创建智能Agent --------------------------
+system_prompt = """
+你是专业医学信息助手，严格按以下规则执行任务：
+1. 需要最新医学指南 → 使用 browser_use_tool
+2. 需要本地书稿 → 使用 search_biomedicine_tool
+3. 整理结果 → 输出标准Markdown表格
+4. 保存文件 → 使用 write_file
+5. 生成PPT → 调用 markdown_to_ppt 工具
+回答清晰、专业、简洁、中文。
+"""
+
+memory = MemorySaver()
+agent = create_react_agent(
+    model=chat_model,
+    tools=tools,
+    prompt=system_prompt,
+    checkpointer=memory
+)
+
+config = {
+    "configurable": {"thread_id": "medical_agent_001"},
+    "recursion_limit": 20
+}
+
+# -------------------------- 打印执行流 --------------------------
+def print_stream(stream):
+    for s in stream:
+        msg = s["messages"][-1]
+        if isinstance(msg, tuple):
+            print(msg)
+        else:
+            msg.pretty_print()
+
+# ===================== 【主程序】一键运行 =====================
+if __name__ == "__main__":
+    # 你的任务
+    task = "查询中国、美国、日本、英国的脑梗（缺血性脑卒中）治疗方案，整理成Markdown表格，保存为：脑梗治疗方案对比.md，然后生成PPT：脑梗治疗方案.pptx"
+
+    print("=" * 60)
+    print("开始执行任务：", task)
+    print("=" * 60)
+
+    inputs = {"messages": [("user", task)]}
+    print_stream(agent.stream(inputs, stream_mode="values", config=config))
