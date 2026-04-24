@@ -1,4 +1,4 @@
-这是一个能联网搜索 + 本地知识库检索 + 自动写文件的AI 智能助手（ReAct 智能体）
+#这是一个能联网搜索 + 本地知识库检索 + 自动写文件的AI 智能助手（ReAct 智能体）
 import os
 import re
 from pydantic import SecretStr, BaseModel
